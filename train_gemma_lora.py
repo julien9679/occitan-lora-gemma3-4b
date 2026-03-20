@@ -1,0 +1,177 @@
+"""
+Occitan LoRA fine-tuning for Gemma 3 4B
+"""
+
+import torch
+import glob
+import random
+from datasets import Dataset
+from transformers import (
+    AutoTokenizer,
+    AutoModelForCausalLM,
+    BitsAndBytesConfig,
+    Trainer,
+    TrainingArguments,
+    DataCollatorForLanguageModeling,
+)
+from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+MODEL_NAME  = "google/gemma-3-4b-it"
+OUTPUT_DIR  = "./gemma-occitan-lora-v3"
+DATA_DIR    = "./data"
+BLOCK_SIZE  = 1024
+
+# Repeat multipliers per category.
+# Set to 1 to use raw file count as-is.
+# Increase a category to boost its influence relative to the others.
+LITERARY_REPEAT     = 1
+JOURNALISTIC_REPEAT = 1
+GRAMMAR_REPEAT      = 3
+
+# ---------------------------------------------------------------------------
+# Collect and balance files
+# ---------------------------------------------------------------------------
+def collect_texts():
+    literary_files      = sorted(glob.glob(f"{DATA_DIR}/literary/*.txt"))
+    journalistic_files  = sorted(glob.glob(f"{DATA_DIR}/journalistic/*.txt"))
+    grammar_files       = sorted(glob.glob(f"{DATA_DIR}/grammar/*.txt"))
+
+    if not literary_files and not journalistic_files and not grammar_files:
+        raise RuntimeError("No training text files found under ./data/")
+
+    print(f"Literary files:      {len(literary_files)}  x{LITERARY_REPEAT}")
+    print(f"Journalistic files:  {len(journalistic_files)}  x{JOURNALISTIC_REPEAT}")
+    print(f"Grammar files:       {len(grammar_files)}  x{GRAMMAR_REPEAT}")
+
+    texts = []
+
+    for path in literary_files:
+        with open(path, encoding="utf-8") as f:
+            content = f.read().strip()
+        if content:
+            for _ in range(LITERARY_REPEAT):
+                texts.append(content)
+
+    for path in journalistic_files:
+        with open(path, encoding="utf-8") as f:
+            content = f.read().strip()
+        if content:
+            for _ in range(JOURNALISTIC_REPEAT):
+                texts.append(content)
+
+    for path in grammar_files:
+        with open(path, encoding="utf-8") as f:
+            content = f.read().strip()
+        if content:
+            for _ in range(GRAMMAR_REPEAT):
+                texts.append(content)
+
+    random.shuffle(texts)
+    print(f"Total text samples after balancing: {len(texts)}")
+    return texts
+
+# ---------------------------------------------------------------------------
+# Chunk-based tokenisation
+# ---------------------------------------------------------------------------
+def tokenise_and_chunk(texts, tokenizer):
+    eos = tokenizer.eos_token_id
+
+    all_ids = []
+    for text in texts:
+        ids = tokenizer(text, add_special_tokens=False)["input_ids"]
+        all_ids.extend(ids)
+        all_ids.append(eos)
+
+    total_blocks = len(all_ids) // BLOCK_SIZE
+    all_ids = all_ids[: total_blocks * BLOCK_SIZE]
+
+    chunks = [
+        all_ids[i : i + BLOCK_SIZE]
+        for i in range(0, len(all_ids), BLOCK_SIZE)
+    ]
+
+    print(f"Total tokens: {total_blocks * BLOCK_SIZE:,}")
+    print(f"Total chunks: {len(chunks)}")
+
+    dataset = Dataset.from_dict({
+        "input_ids":      chunks,
+        "attention_mask": [[1] * BLOCK_SIZE for _ in chunks],
+        "labels":         chunks,
+    })
+    return dataset
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+def main():
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+    tokenizer.pad_token = tokenizer.eos_token
+
+    texts   = collect_texts()
+    dataset = tokenise_and_chunk(texts, tokenizer)
+
+    bnb_config = BitsAndBytesConfig(load_in_4bit=True)
+    model = AutoModelForCausalLM.from_pretrained(
+        MODEL_NAME,
+        quantization_config=bnb_config,
+        device_map="auto",
+        dtype=torch.float16,
+    )
+    model.config.use_cache = False
+    model = prepare_model_for_kbit_training(
+        model,
+        use_gradient_checkpointing=True,
+    )
+
+    lora_config = LoraConfig(
+        r=32,
+        lora_alpha=64,
+        target_modules=[
+            "q_proj", "k_proj", "v_proj", "o_proj",
+            "gate_proj", "up_proj", "down_proj",
+        ],
+        lora_dropout=0.05,
+        bias="none",
+        task_type="CAUSAL_LM",
+    )
+    model = get_peft_model(model, lora_config)
+    model.print_trainable_parameters()
+
+    training_args = TrainingArguments(
+        output_dir=OUTPUT_DIR,
+        per_device_train_batch_size=1,
+        gradient_accumulation_steps=8,
+        gradient_checkpointing=True,
+        learning_rate=2e-4,
+        num_train_epochs=5,
+        warmup_steps=50,
+        lr_scheduler_type="cosine",
+        logging_steps=10,
+        save_steps=200,
+        save_total_limit=2,
+        fp16=True,
+        report_to="none",
+        remove_unused_columns=False,
+        dataloader_num_workers=0,
+    )
+
+    data_collator = DataCollatorForLanguageModeling(
+        tokenizer=tokenizer,
+        mlm=False,
+    )
+
+    trainer = Trainer(
+        model=model,
+        args=training_args,
+        train_dataset=dataset,
+        data_collator=data_collator,
+    )
+    trainer.train()
+    trainer.save_model(OUTPUT_DIR)
+    print(f"Model saved to {OUTPUT_DIR}")
+
+if __name__ == "__main__":
+    main()
