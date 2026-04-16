@@ -20,31 +20,35 @@ from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
 # Config
 # ---------------------------------------------------------------------------
 MODEL_NAME  = "google/gemma-3-4b-it"
-OUTPUT_DIR  = "./gemma-occitan-lora-v3"
+OUTPUT_DIR  = "./occitan-gemma-3-4b-it-dora"
 DATA_DIR    = "./data"
 BLOCK_SIZE  = 1024
+LORA_R      = 16
+LORA_ALPHA  = 32
 
-# Repeat multipliers per category.
-# Set to 1 to use raw file count as-is.
-# Increase a category to boost its influence relative to the others.
+# Repeat multipliers per category
 LITERARY_REPEAT     = 1
 JOURNALISTIC_REPEAT = 1
-GRAMMAR_REPEAT      = 3
+GRAMMAR_REPEAT      = 1
+ENCYCLOPEDIC_REPEAT = 1
 
 # ---------------------------------------------------------------------------
 # Collect and balance files
 # ---------------------------------------------------------------------------
+
 def collect_texts():
     literary_files      = sorted(glob.glob(f"{DATA_DIR}/literary/*.txt"))
     journalistic_files  = sorted(glob.glob(f"{DATA_DIR}/journalistic/*.txt"))
     grammar_files       = sorted(glob.glob(f"{DATA_DIR}/grammar/*.txt"))
+    encyclopedic_files  = sorted(glob.glob(f"{DATA_DIR}/encyclopedic/*.txt"))
 
-    if not literary_files and not journalistic_files and not grammar_files:
+    if not literary_files and not journalistic_files and not grammar_files and not encyclopedic_files:
         raise RuntimeError("No training text files found under ./data/")
 
     print(f"Literary files:      {len(literary_files)}  x{LITERARY_REPEAT}")
     print(f"Journalistic files:  {len(journalistic_files)}  x{JOURNALISTIC_REPEAT}")
     print(f"Grammar files:       {len(grammar_files)}  x{GRAMMAR_REPEAT}")
+    print(f"Encyclopedic files:  {len(encyclopedic_files)}  x{ENCYCLOPEDIC_REPEAT}")
 
     texts = []
 
@@ -69,6 +73,13 @@ def collect_texts():
             for _ in range(GRAMMAR_REPEAT):
                 texts.append(content)
 
+    for path in encyclopedic_files:
+        with open(path, encoding="utf-8") as f:
+            content = f.read().strip()
+        if content:
+            for _ in range(ENCYCLOPEDIC_REPEAT):
+                texts.append(content)
+
     random.shuffle(texts)
     print(f"Total text samples after balancing: {len(texts)}")
     return texts
@@ -76,6 +87,7 @@ def collect_texts():
 # ---------------------------------------------------------------------------
 # Chunk-based tokenisation
 # ---------------------------------------------------------------------------
+
 def tokenise_and_chunk(texts, tokenizer):
     eos = tokenizer.eos_token_id
 
@@ -97,49 +109,70 @@ def tokenise_and_chunk(texts, tokenizer):
     print(f"Total chunks: {len(chunks)}")
 
     dataset = Dataset.from_dict({
-        "input_ids":      chunks,
+        "input_ids": chunks,
         "attention_mask": [[1] * BLOCK_SIZE for _ in chunks],
-        "labels":         chunks,
+        "labels": chunks,
     })
+
     return dataset
 
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+
 def main():
+    print("Loading tokenizer...")
     tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
     tokenizer.pad_token = tokenizer.eos_token
 
-    texts   = collect_texts()
+    print("Collecting texts...")
+    texts = collect_texts()
+
+    print("Tokenising and chunking...")
     dataset = tokenise_and_chunk(texts, tokenizer)
 
+    print("Loading 4-bit model...")
     bnb_config = BitsAndBytesConfig(load_in_4bit=True)
+
     model = AutoModelForCausalLM.from_pretrained(
         MODEL_NAME,
         quantization_config=bnb_config,
         device_map="auto",
         dtype=torch.float16,
     )
+
+    print("Preparing model...")
     model.config.use_cache = False
+
     model = prepare_model_for_kbit_training(
         model,
         use_gradient_checkpointing=True,
     )
 
+
+    print("Setting up LoRA...")
     lora_config = LoraConfig(
-        r=32,
-        lora_alpha=64,
+        r=LORA_R,
+        lora_alpha=LORA_ALPHA,
         target_modules=[
-            "q_proj", "k_proj", "v_proj", "o_proj",
-            "gate_proj", "up_proj", "down_proj",
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "o_proj",
+            "gate_proj",
+            "up_proj",
+            "down_proj",
         ],
         lora_dropout=0.05,
         bias="none",
         task_type="CAUSAL_LM",
+        use_dora=True,
     )
     model = get_peft_model(model, lora_config)
+
     model.print_trainable_parameters()
 
+    print("Setting training arguments...")
     training_args = TrainingArguments(
         output_dir=OUTPUT_DIR,
         per_device_train_batch_size=1,
@@ -163,6 +196,7 @@ def main():
         mlm=False,
     )
 
+    print("Starting training...")
     trainer = Trainer(
         model=model,
         args=training_args,
@@ -170,7 +204,10 @@ def main():
         data_collator=data_collator,
     )
     trainer.train()
+
+    print("Saving model...")
     trainer.save_model(OUTPUT_DIR)
+
     print(f"Model saved to {OUTPUT_DIR}")
 
 if __name__ == "__main__":

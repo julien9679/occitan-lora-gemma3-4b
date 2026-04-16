@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Convert merged Gemma 3 4B model to GGUF and produce multiple quant levels.
+Convert merged Gemma model to GGUF and produce multiple quant levels.
 Requires llama.cpp to be cloned and built alongside this script.
   git clone https://github.com/ggerganov/llama.cpp
   cd llama.cpp && make -j$(nproc)
@@ -14,13 +14,14 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
-MERGED_MODEL   = Path("./gemma-occitan-merged")
-GGUF_DIR       = Path("./gemma-occitan-gguf")
+MERGED_MODEL   = Path("./occitan-gemma-3-12b-it-dora-merged")
+GGUF_DIR       = Path("./occitan-gemma-3-12b-it-dora-gguf")
 LLAMA_CPP_DIR  = Path("./llama.cpp")
 QUANTIZE_BIN   = LLAMA_CPP_DIR / "build/bin/llama-quantize"
 
 # Base conversion output (f16 — lossless, used as source for quantisation)
-GGUF_F16       = GGUF_DIR / "gemma-occitan-f16.gguf"
+GGUF_FILENAME  = "occitan-gemma-3-12b-it-dora"
+GGUF_F16       = GGUF_DIR / (GGUF_FILENAME + "-f16.gguf")
 
 # Quant levels to produce from the f16 base.
 # Q4_K_M  — main recommendation, ~2.5GB, best quality/size tradeoff
@@ -84,7 +85,7 @@ def main():
     # Step 2: quantise f16 GGUF to each target level
     print("\n=== Step 2: quantisation ===")
     for quant in QUANTS:
-        out = GGUF_DIR / f"gemma-occitan-{quant.lower()}.gguf"
+        out = GGUF_DIR / (GGUF_FILENAME + f"-{quant}.gguf")
         print(f"\n--- {quant} → {out} ---")
         run([
             str(QUANTIZE_BIN),

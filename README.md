@@ -1,92 +1,81 @@
-# Occitan LoRA — Gemma 3 4B fine-tuning for Lengadocian
+# Occitan LoRA — Gemma 3 (4B & 12B) Fine-tuning for Lengadocian
 
 ## Introduction
 
 To start with a personal note, I worked on this project partly to become familiar with how training based on an existing model could work on a consumer grade graphics card. The combination of interest in technology and minority language preservation naturally drove me to this outcome.
 
-I researched various LLMs which could fit as the base models. Following some tests, I settled down for Gemma3:4b. I may try with Gemma3:12b in the future after I gather more high quality material. 
+I researched various LLMs which could fit as the base models. Following some tests, I settled down for Gemma3:4b. Afterwards I moved to Gemma3:12b as well and decided to maintain both, as I found more high quality material. 
 My hardware is a GeForce RTX 3060 with 12 GB VRAM.
+
+Please visit my Hugging Face profile page: https://huggingface.co/julienp79
 
 ## Summary
 
-A LoRA fine-tuning project targeting the Lengadocian dialect of Occitan (grafia classica), built on top of [Gemma 3 4B](https://huggingface.co/google/gemma-3-4b-it). The goal is a portable, low-resource model capable of producing fluent Occitan prose across literary, journalistic, and grammatical registers.
+A LoRA fine-tuning project targeting the Lengadocian dialect of Occitan (grafia classica), built on top of the Google Gemma 3 family. The goal is a portable, low-resource model capable of producing fluent Occitan prose across literary, journalistic, encyclopedic and grammatical registers.
 
 ---
 
-## Project structure
+## Project Structure
 
 ```
 occitan/
 ├── data/
 │   ├── literary/        # Literary prose (.txt)
 │   ├── journalistic/    # Press and news texts (.txt)
+│   ├── encyclopedic/    # Curated articles (.txt)
 │   └── grammar/         # Reference grammar texts (.txt)
-├── train_gemma_lora.py
-├── merge_lora_gpu.py
-├── convert_to_gguf.py
-└── evaluate_lora.py
+├── train_occitan_gemma_3_4b_it_lora.py             # Baseline configuration
+├── train_occitan_gemma_3_12b_it_lora.py            # OOM-safe 12B configuration
+├── evaluate_occitan_gemma_3_4b_it_lora.py          # Evaluation scripts, linguistic quality
+├── evaluate_occitan_gemma_3_12b_it_lora.py         #     arbitrary tests included
+├── merge_gpu_occitan_gemma_3_4b_it_lora.py         # Merge scripts
+├── merge_gpu_occitan_gemma_3_12b_it_lora.py
+├── convert_to_gguf_occitan_gemma_3_4b_it_lora.py   # Convert scripts, to provide GGUF options
+└── convert_to_gguf_occitan_gemma_3_12b_it_lora.py
 ```
 
 ---
 
-## Corpus design
+## Corpus Design
 
-Training data is split across three categories, each with an independent repeat multiplier that controls its relative weight in the training mix.
+Training data is split across three categories. To balance the dataset, I wanted the grammar category (often smaller in raw token count) to use a higher repeat multiplier, but I eventually settled for equal representations for all. The option is still present in the script, for potential future needs.
 
 | Category | Contents | Default multiplier |
 |---|---|---|
 | `literary` | Fiction and narrative prose | ×1 |
 | `journalistic` | News articles, press texts | ×1 |
-| `grammar` | Reference grammar | ×3 |
-
-The grammar multiplier is set higher than the others because the grammar corpus typically consists of a few files extracted from a scanned book that predates modern computing. Repeating it three times aims to bring its effective token count into balance with the other categories. All categories are shuffled together before training.
-
-### Corpus sources
-
-Literary anchors include authors from the early to mid 20th century, in order to respect intellectual property rights. I am looking into legal aspects in order to include more modern and contemporary material. Journalistic texts are drawn primarily from scanned old paper sources and a handful of modern online articles.
+| `encyclopedic` | Curated articles | ×1 |
+| `grammar` | Reference grammar | ×1 |
 
 ---
 
-## Training script — `train_gemma_lora.py`
+## Training Configurations
 
-Reads all `.txt` files from `./data/{literary,journalistic,grammar}/`, applies the repeat multipliers, shuffles, tokenises, and fine-tunes using 4-bit QLoRA.
+Moving from the 4B to the 12B model required several surgical tweaks to the training parameters to prevent "Out of Memory" (OOM) errors.
 
-**Key parameters:**
+### Key Parameter Comparison
 
-| Parameter | Value | Notes |
+| Parameter | Gemma 3 4B | Gemma 3 12B (OOM-Safe) |
 |---|---|---|
-| `BLOCK_SIZE` | 1024 | Chunk size in tokens |
-| `LITERARY_REPEAT` | 1 | Repeat multiplier for literary files |
-| `JOURNALISTIC_REPEAT` | 1 | Repeat multiplier for journalistic files |
-| `GRAMMAR_REPEAT` | 3 | Repeat multiplier for grammar files |
-| `r` | 32 | LoRA rank |
-| `lora_alpha` | 64 | LoRA scaling factor |
-| `lora_dropout` | 0.05 | Dropout on LoRA layers |
-| `learning_rate` | 2e-4 | |
-| `num_train_epochs` | 5 | |
-| `per_device_train_batch_size` | 1 | |
-| `gradient_accumulation_steps` | 8 | Effective batch size of 8 |
+| **Base Model** | `google/gemma-3-4b-it` | `google/gemma-3-12b-it` |
+| **Block Size** | 1024 | 384 |
+| **LoRA Rank (r)** | 16 | 8 |
+| **LoRA Alpha** | 32 | 16 |
+| **Optimizer** | `adamw_torch` (Default) | `paged_adamw_8bit` |
+| **Accumulation Steps**| 8 | 16 |
+| **Precision** | fp16 | bf16 (if supported) / TF32 |
+| **Quantization** | Standard 4-bit | NF4 + Double Quant |
 
-LoRA is applied to all projection layers: `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`.
+### Optimization Details for 12B
 
-The following explanations were summarised by a commercial AI model based on the links they point to. It may be too technical for this readme, but I believe some basic understanding of the technology involved is necessary.
-
-These correspond to the linear layers inside each transformer block. The first four (`q_proj`, `k_proj`, `v_proj`, `o_proj`) are the attention projections — query, key, value, and output. The remaining three (`gate_proj`, `up_proj`, `down_proj`) are the feed-forward (MLP) layers that make up most of the block's parameter count. Targeting all seven gives the adapter maximum coverage of the model's learnable structure, at the cost of more trainable parameters than a minimal attention-only configuration. The PEFT documentation covers the tradeoffs and common patterns for `target_modules` selection: [huggingface.co/docs/peft/package_reference/lora](https://huggingface.co/docs/peft/en/package_reference/lora).
-
-**4-bit quantisation and fp16 training (`BitsAndBytesConfig`)**
-
-The model is loaded in 4-bit integer precision via `BitsAndBytesConfig(load_in_4bit=True)`. This reduces the memory footprint of the frozen base model by roughly 4× compared to fp32, making it possible to run on consumer GPUs. The weights are stored in 4-bit but computations are promoted to fp16 at runtime — this is what `dtype=torch.float16` controls: it sets the working precision for activations and gradient calculations, not the storage format. The LoRA adapter itself is trained entirely in fp16. Gradient checkpointing recomputes activations on the backward pass rather than storing them, which trades compute time for further VRAM savings. The HuggingFace bitsandbytes integration is documented at [huggingface.co/docs/transformers/quantization/bitsandbytes](https://huggingface.co/docs/transformers/en/quantization/bitsandbytes).
-
-**Run:**
-```bash
-python3 train_gemma_lora.py
-```
-
-Output is saved to `./gemma-occitan-lora-v3/`. Previous versions were not refined enough to be uploaded here.
+1.  **Memory Paging:** The 12B script utilizes `paged_adamw_8bit`. This optimizer offloads "states" to system RAM if VRAM is exhausted, preventing crashes.
+2.  **Context Reduction:** The `BLOCK_SIZE` was reduced from 1024 to 384. Smaller context windows significantly reduce the memory required for activation maps during the forward pass.
+3.  **Allocator Tweaks:** The 12B script sets `PYTORCH_CUDA_ALLOC_CONF` to `expandable_segments:True` to reduce VRAM fragmentation.
+4.  **Double Quantization:** Uses `bnb_4bit_use_double_quant=True` to save an additional slice of memory by quantizing the quantization constants themselves.
 
 ---
 
-## Evaluation script — `evaluate_lora.py`
+## Evaluation scripts
 
 Structured evaluation covering five diagnostic dimensions. For each prompt, the script generates a configurable number of samples from both the LoRA-adapted model and the unmodified base model, then scores each output against two word lists:
 
@@ -109,53 +98,18 @@ Structured evaluation covering five diagnostic dimensions. For each prompt, the 
 | `register_journalistic_summary` | Factual journalistic summary in correct register |
 | `register_literary_description` | Sustained literary description |
 
-Results are written as JSONL to `./eval_YYYYMMDD_HHMMSS.jsonl` and a normalised summary table is printed to stdout.
-
-**Key parameters:**
-
-| Parameter | Default | Notes |
-|---|---|---|
-| `MAX_NEW_TOKENS` | 300 | |
-| `SAMPLES_PER_PROMPT` | 2 | Base model is only run once (first sample) |
-| `TEMPERATURE` | 0.7 | |
-| `TOP_P` | 0.9 | |
-| `REPETITION_PENALTY` | 1.15 | |
-
-**Run:**
-```bash
-python3 evaluate_lora.py
-```
-
 ---
 
-## Merge script — `merge_lora_gpu.py`
+## Merge & GGUF Conversion
 
-Loads the base model and the LoRA adapter, merges the adapter weights into the base model using `merge_and_unload()`, and saves the result as safetensors alongside a copy of the tokenizer. The merged model is a standard Hugging Face model with no PEFT dependency.
+### Merge script
 
-Input: `./gemma-occitan-lora-v3/`
-Output: `./gemma-occitan-merged/`
+Merges the LoRA adapter weights back into the base model using `merge_and_unload()`. 
+*Note: Merging a 12B model requires approximately 24GB of system RAM or a GPU with at least 12GB VRAM if using specific offloading.*
 
-Requires enough VRAM to hold the full fp16 model (~8 GB).
+### GGUF conversion script
 
-**Run:**
-```bash
-python3 merge_lora_gpu.py
-```
-
----
-
-## GGUF conversion script — `convert_to_gguf.py`
-
-Converts the merged Hugging Face model to GGUF format and produces multiple quantisation levels. Requires `llama.cpp` to be cloned and built in the same directory before running.
-
-**Prerequisites:**
-```bash
-git clone https://github.com/ggerganov/llama.cpp
-cd llama.cpp && cmake -B build -DGGML_CUDA=ON && cmake --build build --config Release -j$(nproc)
-pip install -r llama.cpp/requirements.txt
-```
-
-The script first converts the safetensors to a lossless f16 GGUF, then quantises that base to each target level:
+Converts the merged model to GGUF for use in `llama.cpp` or LM Studio.
 
 | Quant | Approx. size | Notes |
 |---|---|---|
@@ -163,14 +117,6 @@ The script first converts the safetensors to a lossless f16 GGUF, then quantises
 | Q5\_K\_M | ~3.0 GB | Higher quality, for users with more RAM |
 | Q8\_0 | ~4.5 GB | Near-lossless, for power users |
 | Q2\_K | ~1.5 GB | Aggressive compression, very constrained hardware |
-
-Input: `./gemma-occitan-merged/`
-Output: `./gemma-occitan-gguf/`
-
-**Run:**
-```bash
-python convert_to_gguf.py
-```
 
 ---
 
@@ -303,4 +249,3 @@ A CUDA-capable GPU is required for training and merging.
 ## Dialect and orthographic scope
 
 All material targets the **Lengadocian** dialect in **grafia classica** (IEO standard). Gascon, Auvergnat, Provençal forms as well as Catalan encountered in source material have been corrected or excluded to retain consistency. French glosses originally present in grammar files have been stripped where they do not serve a contrastive function.
-

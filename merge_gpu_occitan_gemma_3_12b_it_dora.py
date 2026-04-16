@@ -2,9 +2,9 @@ import torch
 from peft import PeftModel
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-BASE_MODEL    = "google/gemma-3-4b-it"
-LORA_PATH     = "./gemma-occitan-lora-v3"
-MERGED_OUTPUT = "./gemma-occitan-merged"
+BASE_MODEL    = "google/gemma-3-12b-it"
+LORA_PATH     = "./occitan-gemma-3-12b-it-dora"
+MERGED_OUTPUT = "./occitan-gemma-3-12b-it-dora-merged"
 
 print("Loading base model on GPU...")
 model = AutoModelForCausalLM.from_pretrained(
